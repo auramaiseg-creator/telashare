@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TelaShare</title>
+<style>
+  :root { --bg:#1e1f22; --card:#2b2d31; --text:#f2f3f5; --muted:#949ba4; --accent:#5865f2; --danger:#da373c; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text);
+         min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px; }
+  .card { background:var(--card); border-radius:12px; padding:24px; width:100%; max-width:900px; }
+  h1 { margin:0 0 16px; font-size:22px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; }
+  button, input { font-size:16px; padding:12px 16px; border-radius:8px; border:none; }
+  button { background:var(--accent); color:#fff; cursor:pointer; }
+  button.danger { background:var(--danger); }
+  button.ghost { background:#404249; }
+  input { background:#1e1f22; color:var(--text); text-transform:uppercase; letter-spacing:3px; width:160px; }
+  video { width:100%; background:#000; border-radius:8px; margin-top:16px; max-height:70vh; }
+  .code { font-size:32px; letter-spacing:6px; font-weight:700; }
+  .muted { color:var(--muted); font-size:14px; }
+  .hidden { display:none; }
+  #msg { margin-top:12px; font-size:14px; color:#f0b232; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🖥️ TelaShare</h1>
+
+  <div id="home">
+    <div class="row">
+      <button id="btnCreate">Criar sala e compartilhar tela</button>
+    </div>
+    <p class="muted">ou entre numa sala existente:</p>
+    <div class="row">
+      <input id="codeInput" maxlength="6" placeholder="CÓDIGO">
+      <button id="btnJoin" class="ghost">Entrar</button>
+    </div>
+  </div>
+
+  <div id="hostView" class="hidden">
+    <p class="muted">Código da sala (passe para quem vai assistir):</p>
+    <div class="code" id="roomCode"></div>
+    <p class="muted" id="viewerCount">0 espectadores</p>
+    <div class="row">
+      <button id="btnStop" class="danger">Parar e fechar sala</button>
+    </div>
+  </div>
+
+  <div id="viewerView" class="hidden">
+    <p class="muted">Sala <b id="viewerCode"></b></p>
+    <div class="row">
+      <button id="btnUnmute" class="ghost">🔊 Ativar som</button>
+      <button id="btnLeave" class="danger">Sair</button>
+    </div>
+  </div>
+
+  <video id="video" autoplay playsinline controls class="hidden"></video>
+  <div id="msg"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+const peers = new Map();   // anfitrião: id do espectador -> RTCPeerConnection
+let localStream = null;    // anfitrião
+let viewerPc = null;       // espectador
+
+const wsSend = (m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
+const setMsg = (t) => ($('msg').textContent = t || '');
+function show(view) {
+  ['home', 'hostView', 'viewerView'].forEach((v) => $(v).classList.toggle('hidden', v !== view));
+}
+
+/* ---------- ANFITRIÃO ---------- */
+$('btnCreate').onclick = async () => {
+  try {
+    localStream = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: true,
+      systemAudio: 'exclude',        // não incluir o som geral do sistema
+      selfBrowserSurface: 'exclude',
+    });
+  } catch (e) {
+    return setMsg('Compartilhamento cancelado ou bloqueado.');
+  }
+
+  const vTrack = localStream.getVideoTracks()[0];
+  const surface = vTrack.getSettings().displaySurface; // 'browser' | 'window' | 'monitor'
+  const hasAudio = localStream.getAudioTracks().length > 0;
+
+  if (surface === 'browser' && hasAudio) setMsg('Compartilhando uma aba: só o áudio dessa aba é enviado.');
+  else if (surface === 'window') setMsg('Compartilhando uma janela: o navegador não captura áudio de janelas, então irá sem som.');
+  else if (surface === 'monitor') setMsg('Tela inteira: o áudio do sistema está excluído, então irá sem som.');
+  else setMsg('');
+
+  vTrack.onended = stopHosting;
+  $('video').srcObject = localStream;
+  $('video').muted = true;
+  $('video').classList.remove('hidden');
+  wsSend({ type: 'create' });
+};
+
+async function addViewer(id) {
+  const pc = new RTCPeerConnection(rtcConfig);
+  peers.set(id, pc);
+  localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+  pc.onicecandidate = (e) => e.candidate && wsSend({ type: 'candidate', to: id, candidate: e.candidate });
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  wsSend({ type: 'offer', to: id, sdp: pc.localDescription });
+  updateCount();
+}
+
+function updateCount() {
+  const n = peers.size;
+  $('viewerCount').textContent = `${n} espectador${n === 1 ? '' : 'es'}`;
+}
+
+function stopHosting() {
+  localStream && localStream.getTracks().forEach((t) => t.stop());
+  peers.forEach((pc) => pc.close());
+  peers.clear();
+  ws.close();
+  location.reload();
+}
+$('btnStop').onclick = stopHosting;
+
+/* ---------- ESPECTADOR ---------- */
+$('btnJoin').onclick = () => {
+  const code = $('codeInput').value.trim();
+  if (code) wsSend({ type: 'join', code });
+};
+$('btnLeave').onclick = () => { ws.close(); location.reload(); };
+$('btnUnmute').onclick = () => { $('video').muted = false; $('video').play(); };
+
+async function onOffer(m) {
+  viewerPc = new RTCPeerConnection(rtcConfig);
+  viewerPc.onicecandidate = (e) => e.candidate && wsSend({ type: 'candidate', candidate: e.candidate });
+  viewerPc.ontrack = (e) => {
+    $('video').srcObject = e.streams[0];
+    $('video').muted = true; // navegadores exigem um clique para liberar o som
+    $('video').classList.remove('hidden');
+  };
+  await viewerPc.setRemoteDescription(m.sdp);
+  const answer = await viewerPc.createAnswer();
+  await viewerPc.setLocalDescription(answer);
+  wsSend({ type: 'answer', sdp: viewerPc.localDescription });
+}
+
+/* ---------- MENSAGENS DO SERVIDOR ---------- */
+ws.onmessage = async (ev) => {
+  const m = JSON.parse(ev.data);
+  switch (m.type) {
+    case 'created':
+      $('roomCode').textContent = m.code;
+      show('hostView');
+      break;
+    case 'viewer-joined': await addViewer(m.id); break;
+    case 'viewer-left':
+      peers.get(m.id)?.close();
+      peers.delete(m.id);
+      updateCount();
+      break;
+    case 'joined':
+      $('viewerCode').textContent = m.code;
+      show('viewerView');
+      setMsg('Aguardando a transmissão...');
+      break;
+    case 'offer': setMsg(''); await onOffer(m); break;
+    case 'answer': await peers.get(m.from)?.setRemoteDescription(m.sdp); break;
+    case 'candidate': {
+      const pc = localStream ? peers.get(m.from) : viewerPc;
+      pc && (await pc.addIceCandidate(m.candidate).catch(() => {}));
+      break;
+    }
+    case 'room-closed': setMsg('O anfitrião encerrou a sala.'); $('video').classList.add('hidden'); break;
+    case 'error': setMsg(m.message); break;
+  }
+};
+</script>
+</body>
+</html>
